@@ -3,13 +3,188 @@
 #![warn(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use oxidd_core::{HasLevel, LevelNo, LevelSwapper, LevelView, Manager, Node, VarNo};
+use oxidd_core::{
+    Edge, HasLevel, InnerNode, LevelNo, LevelSwapper, LevelView, Manager, Node, NodeID, VarNo,
+    util::{NodeSet, Ref},
+};
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap, hash::Hash, process::Child, time::{Duration, Instant},
+};
+
+use fixedbitset::FixedBitSet;
 
 mod set_var_order;
 pub use set_var_order::{set_var_order, set_var_order_seq};
 
+#[derive(Debug)]
+struct Imatrix {
+    deps: FixedBitSet,
+    size: u32,
+}
+
+// TODO : Safe space with triangle usage?
+impl Imatrix {
+    fn new(num_var: VarNo) -> Self {
+        Self {
+            deps: FixedBitSet::with_capacity((num_var * num_var) as usize),
+            size: num_var,
+        }
+    }
+
+    fn add_dependency(mut self, var1: VarNo, var2: VarNo) {
+        self.deps.put((self.size * (var1 - 1) + var2) as usize);
+        self.deps.put((self.size * (var2 - 1) + var1) as usize);
+    }
+
+    fn depends(&self, var1: VarNo, var2: VarNo) -> bool {
+        self.deps[(self.size * (var1 - 1) + var2) as usize]
+            || self.deps[(self.size * (var2 - 1) + var1) as usize]
+    }
+}
+
+fn get_roots<M: Manager>(manager: &M) -> Vec<NodeID>
+where
+    M::InnerNode: HasLevel,
+    M::Rules: LevelSwapper<M>,
+{
+    // TODO: What about garbage collection?
+
+    // Map from node_id to in_degree
+    let mut in_degrees: HashMap<NodeID, usize> = HashMap::new();
+    let mut candidates: Vec<(NodeID, usize)> = vec![];
+
+    for level in manager.levels() {
+        for edge in level.iter() {
+            let id = edge.node_id();
+            if let Node::Inner(inner) = manager.get_node(edge) {
+                candidates.push((id, inner.ref_count()));
+                // augment refcount from children
+                for child in inner.children() {
+                    *in_degrees.entry(child.node_id()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    candidates
+        .into_iter()
+        .filter_map(|(id, refcount)| {
+            let incount = in_degrees.get(&id).copied().unwrap_or(0);
+            if incount < refcount { Some(id) } else { None }
+        })
+        .collect()
+}
+
+fn combine_descendants<'a, M: Manager>(manager: M, parent: VarNo, child: VarNo, desc: &'a mut Imatrix) {
+    for i in manager.num_vars() {
+        if desc.depends(child, i) {
+            desc.add_dependency(parent, i);
+        }
+    }
+}
+
+fn combine_previous_descendants<M: Manager>(manager: M, parent: VarNo, child: VarNo, desc: &'a mut Imatrix, imatrix: &Imatrix)  {
+    for i in manager.num_vars() {
+        if imatrix.depends(child, i) {
+            desc.add_dependency(parent, i);
+        }
+    }
+}
+
+fn is_inner<M: Manager>(manager: &M, edge: Ref<'_, M::Edge>) -> bool {
+   let n : Node = manager.get_node(edge);
+   return n.is_inner();
+}
+
+fn var<M: Manager>(manager: &M, edge: Ref<'_, M::Edge>) -> VarNo {
+    let n: Node = manager.get_node(edge);
+    let level: LevelNo = n.level();
+    manager.level_to_var(level)
+}
+
+fn add_dependencies<M: Manager>(
+    manager: M,
+    edge: Ref<'_, M::Edge>,
+    seen: &mut FixedBitSet,
+    dep: &mut Imatrix,
+    imatrix: &mut Imatrix,
+) {
+    for i in manager.num_vars() {
+        for j in manager.num_vars() {
+            if dep.depends(i, j) {
+                imatrix.add_dependency(i, j);
+            }
+        }
+    }
+}
+
+fn get_descendants<'a, M: Manager>(
+    manager: &M,
+    edge: Ref<'_, M::Edge>,
+    seen: &mut FixedBitSet, // records interconnections between subgraphs -> lives for all iterations
+    desc: &'a mut Imatrix, // fresh variable
+    imatrix: &Imatrix,
+) {
+    // directly stop if we reached a terminal
+    if is_terminal(manager, edge) {
+        return;
+    } // direct return of variable?
+    let v: VarNo = var(manager, edge);
+    if !seen.contains(v as usize) {
+        seen.insert(v as usize);
+
+        todo!("look at actual implementation of the base case");
+        desc.insert(v as usize);
+
+        // recurse children
+        if let Node::Inner(inner) = manager.get_node(edge) {
+            for child in inner.children() {
+                if is_inner(manager, child) {
+                    get_descendants(manager, child, seen, desc, imatrix);
+                    // combine descendants
+                    let c = var(manager, child);
+                    combine_descendants(manager, v, c, desc)
+                }
+            }
+        }
+    } else {
+        if let Node::Inner(inner) = manager.get_node(edge) {
+            for child in inner.children() {
+                if is_inner(manager, child) {
+                    let c = var(manager, child);
+                    combine_previous_descendants(manager, v, c, desc, imatrix);
+                }
+            }
+    }
+}
+
+/// Construct an interaction matrix
+fn construct_imatrix<M: Manager>(manager: &M) -> Imatrix
+where
+    M::InnerNode: HasLevel,
+    M::Rules: LevelSwapper<M>,
+{
+    // get construction state
+    let mut imatrix = Imatrix::new(manager.num_vars());
+    let roots: Vec<NodeID> = get_roots(manager);
+    let seen: FixedBitSet = FixedBitSet::with_capacity((manager.num_vars()) as usize);
+
+    // recurse into every root
+    for level in manager.levels() {
+        for edge in level.iter() {
+            TODO; //fix slow search?
+            let v = var( manager, edge);
+            if roots.contains(&(v as usize)) {
+                let mut desc: Imatrix =
+                    Imatrix::new((manager.num_vars()));
+                get_descendants(manager, edge, &mut seen, &mut desc, &imatrix);
+                add_dependencies(manager, edge, &mut seen, &mut desc, &mut imatrix);
+            };
+        }
+    }
+    imatrix
+}
 /// Swap the level given by `upper_no` with the level directly below.
 ///
 /// # Safety
@@ -219,6 +394,8 @@ pub fn sifting_one_level_optimized<M: Manager>(
     let starting_level: LevelNo = level;
     //let old: isize = 0;
     let mut bestpos: LevelNo = starting_level;
+    let mut best: isize = 0;
+    let mut current: isize = 0;
     let mut current_level: LevelNo = starting_level;
 
     let upper_level_limit: LevelNo = starting_level.saturating_add(level_limit as LevelNo);
@@ -233,7 +410,7 @@ pub fn sifting_one_level_optimized<M: Manager>(
                 // get the variables
                 let current_var: VarNo = manager.level_to_var(current_level);
                 let upper_var: VarNo = manager.level_to_var(current_level - 1);
-                let diff = unsafe {
+                current += unsafe {
                     M::Rules::swap(
                         manager,
                         current_level - 1,
@@ -245,8 +422,9 @@ pub fn sifting_one_level_optimized<M: Manager>(
                 current_level -= 1;
 
                 // check if we found a better place
-                if diff < 0 {
+                if current < best {
                     bestpos = current_level;
+                    best = current;
                 }
                 if current_level <= lower_level_limit {
                     break;
@@ -269,8 +447,11 @@ pub fn sifting_one_level_optimized<M: Manager>(
                 current_level += 1;
 
                 // check if we found a better place
+                let nodes = manager.num_inner_nodes();
+                let diff: isize = nodes.wrapping_sub(best) as isize;
                 if diff < 0 {
                     bestpos = current_level;
+                    best = nodes;
                 }
 
                 if current_level >= upper_level_limit {
@@ -393,3 +574,4 @@ where
 
     return sifting_variable_sequence_optimized(manager, &heuristic, time_limit, level_limit);
 }
+

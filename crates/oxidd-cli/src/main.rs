@@ -575,7 +575,7 @@ where
                     oxidd_reorder::sifting(reorder_context, time_limit, level_limit);
                 }
                 Heuristic::BiggestLayerOptimized => {
-                    oxidd_reorder::sifting_heuristic_sequence(
+                    sifted_levels = oxidd_reorder::sifting_heuristic_sequence(
                         reorder_context,
                         heuristic_num,
                         time_limit,
@@ -591,6 +591,8 @@ where
     });
 
     println!("reordering took {}", HDuration(start.elapsed()));
+
+    report_dd_node_count(None);
 
     // Count nodes and satisfying assignments
     let mut model_count_cache: SatCountCache<
